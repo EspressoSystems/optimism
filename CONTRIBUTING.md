@@ -108,6 +108,23 @@ mise install
 `mise` will notify you if any dependencies are outdated. Simply run `mise install` again to install
 the latest versions of the dependencies if you receive these notifications.
 
+#### Alternative: Nix
+
+If you use [Nix](https://nixos.org/download/), you can get a shell with the build and test tools
+instead of installing `mise`. It supports Linux and Apple Silicon Macs:
+
+```bash
+nix develop
+```
+
+If Nix reports that flakes are disabled, add `experimental-features = nix-command flakes` to
+`~/.config/nix/nix.conf`.
+
+`mise.toml` remains the source of truth for tool versions and is what CI uses. When it bumps
+Foundry, update the version and hashes in `flake.nix` too. Other tools in the Nix shell can be
+slightly newer. Less common tools, such as Slither, Semgrep, `cargo-prove` and `abigen`, are only
+available through `mise`.
+
 ### Building the Monorepo
 
 You must install all of the required [Software Dependencies](#software-dependencies) to build the
