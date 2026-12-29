@@ -3,10 +3,12 @@ package altda
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -15,6 +17,45 @@ var ErrNotFound = errors.New("not found")
 
 // ErrInvalidInput is returned when the input is not valid for posting to the DA storage.
 var ErrInvalidInput = errors.New("invalid input")
+
+// DropCommitmentError signals a permanent rejection of a generic commitment.
+type DropCommitmentError struct {
+	StatusCode int
+	Msg        string
+}
+
+func (e *DropCommitmentError) Error() string {
+	return fmt.Sprintf("invalid DA commitment (code %d): %s", e.StatusCode, e.Msg)
+}
+
+// Validate checks whether the server supplied a recognized rejection code.
+func (e *DropCommitmentError) Validate() error {
+	if e.StatusCode < 1 || e.StatusCode > 4 {
+		return fmt.Errorf("unknown DA rejection code: %d", e.StatusCode)
+	}
+	return nil
+}
+
+const maxDropResponseSize = 5000
+
+func parseDropResponse(resp *http.Response) error {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDropResponseSize))
+	if err != nil {
+		return fmt.Errorf("reading DA rejection: %w", err)
+	}
+	// At the limit, only a matching Content-Length rules out a truncated response.
+	if len(body) == maxDropResponseSize && resp.ContentLength != maxDropResponseSize {
+		return fmt.Errorf("DA rejection exceeds %d bytes or is incomplete", maxDropResponseSize)
+	}
+	var rejection DropCommitmentError
+	if err := json.Unmarshal(body, &rejection); err != nil {
+		return fmt.Errorf("decoding DA rejection: %w", err)
+	}
+	if err := rejection.Validate(); err != nil {
+		return err
+	}
+	return &rejection
+}
 
 // DAClient is an HTTP client to communicate with a DA storage service.
 // It creates commitments and retrieves input data + verifies if needed.
@@ -36,9 +77,14 @@ func NewDAClient(url string, verify bool, pc bool) *DAClient {
 	}
 }
 
-// GetInput returns the input data for the given encoded commitment bytes.
-func (c *DAClient) GetInput(ctx context.Context, comm CommitmentData) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/get/0x%x", c.url, comm.Encode()), nil)
+// GetInput fetches the input at the L1 block containing the batcher transaction.
+func (c *DAClient) GetInput(ctx context.Context, comm CommitmentData, l1InclusionBlockNumber uint64) ([]byte, error) {
+	generic := comm.CommitmentType() == GenericCommitmentType
+	endpoint := fmt.Sprintf("%s/get/0x%x", strings.TrimRight(c.url, "/"), comm.Encode())
+	if generic {
+		endpoint += fmt.Sprintf("?l1_inclusion_block_number=%d", l1InclusionBlockNumber)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
@@ -47,13 +93,17 @@ func (c *DAClient) GetInput(ctx context.Context, comm CommitmentData) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusNotFound {
+	defer resp.Body.Close()
+	// Only Keccak commitments can resolve missing data through an L1 challenge.
+	if resp.StatusCode == http.StatusNotFound && !generic {
 		return nil, ErrNotFound
+	}
+	if resp.StatusCode == http.StatusTeapot && generic {
+		return nil, parseDropResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to get preimage: %v", resp.StatusCode)
 	}
-	defer resp.Body.Close()
 	input, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
