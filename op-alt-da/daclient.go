@@ -3,7 +3,6 @@ package altda
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,45 +16,6 @@ var ErrNotFound = errors.New("not found")
 
 // ErrInvalidInput is returned when the input is not valid for posting to the DA storage.
 var ErrInvalidInput = errors.New("invalid input")
-
-// DropCommitmentError signals a permanent rejection of a generic commitment.
-type DropCommitmentError struct {
-	StatusCode int
-	Msg        string
-}
-
-func (e *DropCommitmentError) Error() string {
-	return fmt.Sprintf("invalid DA commitment (code %d): %s", e.StatusCode, e.Msg)
-}
-
-// Validate checks whether the server supplied a recognized rejection code.
-func (e *DropCommitmentError) Validate() error {
-	if e.StatusCode < 1 || e.StatusCode > 4 {
-		return fmt.Errorf("unknown DA rejection code: %d", e.StatusCode)
-	}
-	return nil
-}
-
-const maxDropResponseSize = 5000
-
-func parseDropResponse(resp *http.Response) error {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDropResponseSize))
-	if err != nil {
-		return fmt.Errorf("reading DA rejection: %w", err)
-	}
-	// At the limit, only a matching Content-Length rules out a truncated response.
-	if len(body) == maxDropResponseSize && resp.ContentLength != maxDropResponseSize {
-		return fmt.Errorf("DA rejection exceeds %d bytes or is incomplete", maxDropResponseSize)
-	}
-	var rejection DropCommitmentError
-	if err := json.Unmarshal(body, &rejection); err != nil {
-		return fmt.Errorf("decoding DA rejection: %w", err)
-	}
-	if err := rejection.Validate(); err != nil {
-		return err
-	}
-	return &rejection
-}
 
 // DAClient is an HTTP client to communicate with a DA storage service.
 // It creates commitments and retrieves input data + verifies if needed.
