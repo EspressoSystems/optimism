@@ -74,11 +74,16 @@ func (s *AltDADataSource) Next(ctx context.Context) (eth.Data, error) {
 	}
 	// use the commitment to fetch the input from the AltDA provider.
 	data, err := s.fetcher.GetInput(ctx, s.l1, s.comm, s.id)
+	var drop *altda.DropCommitmentError
 	// GetInput may call for a reorg if the pipeline is stalled and the AltDA manager
 	// continued syncing origins detached from the pipeline origin.
 	if errors.Is(err, altda.ErrReorgRequired) {
 		// challenge for a new previously derived commitment expired.
 		return nil, NewResetError(err)
+	} else if errors.As(err, &drop) {
+		s.log.Warn("skipping invalid DA commitment", "err", drop, "origin", s.id)
+		s.comm = nil
+		return nil, NotEnoughData
 	} else if errors.Is(err, altda.ErrCommitmentTypeMismatch) {
 		// expected different commitment type
 		s.log.Warn("commitment mismatch, skipping batch", "err", err.Error())

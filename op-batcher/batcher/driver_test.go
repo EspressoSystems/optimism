@@ -539,6 +539,41 @@ func TestBatchSubmitter_LoadBlocksIntoState_DepositPayload(t *testing.T) {
 	})
 }
 
+func TestBatchSubmitter_ResubmitAfterDroppedCommitment(t *testing.T) {
+	bs, ep := setup(t, nil)
+	payload := newMiniL2Payload(1, 101, common.Hash{}, genesisL1Origin, 0)
+	require.NoError(t, bs.channelMgr.AddL2Block(payload))
+	original, err := bs.channelMgr.TxData(testL1Head(124), false, pubInfo{forcePublish: true})
+	require.NoError(t, err)
+	bs.channelMgr.TxConfirmed(original.ID(), eth.BlockID{Number: 125})
+
+	// L1 confirmed the transaction, but derivation skipped its DA commitment.
+	// Only reload once derivation has moved past the inclusion block.
+	status := &eth.SyncStatus{
+		HeadL1:      eth.L1BlockRef{Number: 126},
+		CurrentL1:   eth.L1BlockRef{Number: 125},
+		LocalSafeL2: eth.L2BlockRef{Number: 100, L1Origin: eth.BlockID{Number: genesisL1Origin}},
+		UnsafeL2:    eth.L2BlockRef{Number: 101, Hash: payload.BlockHash},
+	}
+	require.Nil(t, bs.syncAndPrune(status))
+	status.CurrentL1 = status.HeadL1
+	reload := bs.syncAndPrune(status)
+	require.Equal(t, &inclusiveBlockRange{101, 101}, reload)
+
+	ep.ethClient.ExpectPayloadByNumber(101, &eth.ExecutionPayloadEnvelope{ExecutionPayload: payload}, nil)
+	require.NoError(t, bs.loadBlocksIntoState(t.Context(), reload.start, reload.end, nil, nil))
+	retry, err := bs.channelMgr.TxData(testL1Head(126), false, pubInfo{forcePublish: true})
+	require.NoError(t, err)
+	before, err := derive.ParseFrames(original.CallData())
+	require.NoError(t, err)
+	after, err := derive.ParseFrames(retry.CallData())
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.Len(t, after, 1)
+	require.NotEqual(t, before[0].ID, after[0].ID)
+	require.Equal(t, before[0].Data, after[0].Data)
+}
+
 // sendTransaction invariant shuts the batcher down through closeApp and returns
 // an error.
 func TestBatchSubmitter_SendTransactionInvariants(t *testing.T) {

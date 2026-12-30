@@ -45,7 +45,7 @@ type L1Fetcher interface {
 
 // DAStorage interface for calling the DA storage server.
 type DAStorage interface {
-	GetInput(ctx context.Context, key CommitmentData) ([]byte, error)
+	GetInput(ctx context.Context, key CommitmentData, l1InclusionBlockNumber uint64) ([]byte, error)
 	SetInput(ctx context.Context, img []byte) (CommitmentData, error)
 }
 
@@ -208,6 +208,17 @@ func (d *DA) GetInput(ctx context.Context, l1 L1Fetcher, comm CommitmentData, bl
 	if d.cfg.CommitmentType != comm.CommitmentType() {
 		return nil, fmt.Errorf("invalid commitment type; expected: %v, got: %v: %w", d.cfg.CommitmentType, comm.CommitmentType(), ErrCommitmentTypeMismatch)
 	}
+	// Generic commitments have no L1 challenge. Only track successful reads.
+	if d.cfg.CommitmentType == GenericCommitmentType {
+		d.log.Info("getting input", "comm", comm)
+		data, err := d.storage.GetInput(ctx, comm, blockId.Number)
+		if err != nil {
+			return nil, err
+		}
+		d.state.TrackCommitment(comm, blockId)
+		return data, nil
+	}
+
 	status := d.state.GetChallengeStatus(comm, blockId.Number)
 	// check if the challenge is expired
 	if status == ChallengeExpired {
@@ -216,17 +227,14 @@ func (d *DA) GetInput(ctx context.Context, l1 L1Fetcher, comm CommitmentData, bl
 		// If we used the data & then expire the challenge later, we do that during the AdvanceChallengeOrigin step
 		return nil, ErrExpiredChallenge
 	}
-	// Record the commitment for later finalization / invalidation
+	// A pending Keccak read must hold back finality even when storage is unavailable.
 	d.state.TrackCommitment(comm, blockId)
 	d.log.Info("getting input", "comm", comm, "status", status)
 
 	// Fetch the input from the DA storage.
-	data, err := d.storage.GetInput(ctx, comm)
-	notFound := errors.Is(ErrNotFound, err)
+	data, err := d.storage.GetInput(ctx, comm, blockId.Number)
+	notFound := errors.Is(err, ErrNotFound)
 	if err != nil && !notFound {
-		d.log.Error("failed to get preimage", "err", err)
-		// the storage client request failed for some other reason
-		// in which case derivation pipeline should be retried
 		return nil, err
 	}
 
@@ -253,15 +261,9 @@ func (d *DA) GetInput(ctx context.Context, l1 L1Fetcher, comm CommitmentData, bl
 			}
 			return nil, ErrPendingChallenge
 		case ChallengeResolved:
-			// Generic Commitments don't resolve from L1 so if we still can't find the data we're out of luck
-			if comm.CommitmentType() == GenericCommitmentType {
-				return nil, ErrMissingPastWindow
-			}
-			// Keccak commitments resolve from L1, so we should have the data in the challenge resolved input
-			if comm.CommitmentType() == Keccak256CommitmentType {
-				ch, _ := d.state.GetChallenge(comm, blockId.Number)
-				return ch.input, nil
-			}
+			// Keccak commitments resolve from L1.
+			ch, _ := d.state.GetChallenge(comm, blockId.Number)
+			return ch.input, nil
 		}
 	}
 	// regardless of the potential notFound error, if this challenge status is not handled, return an error

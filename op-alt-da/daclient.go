@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -36,9 +37,14 @@ func NewDAClient(url string, verify bool, pc bool) *DAClient {
 	}
 }
 
-// GetInput returns the input data for the given encoded commitment bytes.
-func (c *DAClient) GetInput(ctx context.Context, comm CommitmentData) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/get/0x%x", c.url, comm.Encode()), nil)
+// GetInput fetches the input at the L1 block containing the batcher transaction.
+func (c *DAClient) GetInput(ctx context.Context, comm CommitmentData, l1InclusionBlockNumber uint64) ([]byte, error) {
+	generic := comm.CommitmentType() == GenericCommitmentType
+	endpoint := fmt.Sprintf("%s/get/0x%x", strings.TrimRight(c.url, "/"), comm.Encode())
+	if generic {
+		endpoint += fmt.Sprintf("?l1_inclusion_block_number=%d", l1InclusionBlockNumber)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
@@ -47,13 +53,17 @@ func (c *DAClient) GetInput(ctx context.Context, comm CommitmentData) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusNotFound {
+	defer resp.Body.Close()
+	// Only Keccak commitments can resolve missing data through an L1 challenge.
+	if resp.StatusCode == http.StatusNotFound && !generic {
 		return nil, ErrNotFound
+	}
+	if resp.StatusCode == http.StatusTeapot && generic {
+		return nil, parseDropResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to get preimage: %v", resp.StatusCode)
 	}
-	defer resp.Body.Close()
 	input, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err

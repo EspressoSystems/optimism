@@ -228,6 +228,40 @@ func (m *mockL1Fetcher) ExpectL1BlockRefByNumber(num uint64, ref eth.L1BlockRef,
 	m.Mock.On("L1BlockRefByNumber", num).Once().Return(ref, err)
 }
 
+func TestKeccakRetryBlocksFinality(t *testing.T) {
+	ctx := t.Context()
+	logger := testlog.Logger(t, log.LevelWarn)
+	cfg := Config{CommitmentType: Keccak256CommitmentType, ChallengeWindow: 90, ResolveWindow: 160}
+	storage := &DAErrFaker{Client: NewMockDAClient(logger)}
+	da := NewAltDAWithStorage(logger, cfg, storage, &NoopMetrics{})
+	comm, err := storage.SetInput(ctx, []byte("frame"))
+	require.NoError(t, err)
+
+	inclusion := l1Ref(100)
+	l1 := &mockL1Fetcher{}
+	l1.ExpectFetchReceipts(inclusion.Hash, nil, nil, nil)
+	// Without a tracked commitment, the retry would advance finality to 210 - 90.
+	l1.On("L1BlockRefByNumber", uint64(120)).Return(l1Ref(120), nil).Maybe()
+	var finalized eth.L1BlockRef
+	da.OnFinalizedHeadSignal(func(head eth.L1BlockRef) { finalized = head })
+
+	for _, head := range []uint64{210, 220} {
+		require.NoError(t, da.AdvanceL1Origin(ctx, l1, inclusion.ID()))
+		storage.ActGetPreImageFail()
+		_, err := da.GetInput(ctx, l1, comm, inclusion)
+		require.ErrorContains(t, err, "get input failed")
+		da.Finalize(l1Ref(head))
+		require.Less(t, finalized.Number, inclusion.Number)
+	}
+
+	// Once the read succeeds and the challenge window expires, finality can advance.
+	_, err = da.GetInput(ctx, l1, comm, inclusion)
+	require.NoError(t, err)
+	require.NoError(t, da.AdvanceCommitmentOrigin(ctx, l1, bID(221)))
+	da.Finalize(l1Ref(221))
+	require.Equal(t, inclusion, finalized)
+}
+
 // TestUpdateFinalizedHead tests the updateFinalizedHead behavior with and without commitments.
 // When there are no commitments, updateFinalizedHead preserves the existing finalizedHead,
 // which is managed by updateFinalizedFromL1 called from AdvanceL1Origin.

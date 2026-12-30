@@ -5,13 +5,18 @@ import (
 	"io"
 	"math/big"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	altda "github.com/ethereum-optimism/optimism/op-alt-da"
 	optypes "github.com/ethereum-optimism/optimism/op-core/types"
+	"github.com/ethereum-optimism/optimism/op-node/metrics"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/ptr"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 	"github.com/ethereum-optimism/optimism/op-service/testutils"
 	"github.com/ethereum/go-ethereum"
@@ -23,6 +28,116 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAltDADataSourceDropAndRetry(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.RequestURI {
+		case "/get/0x01aa?l1_inclusion_block_number=42":
+			switch attempts.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 2:
+				w.WriteHeader(http.StatusNotFound)
+			case 3:
+				http.Error(w, "invalid JSON", http.StatusTeapot)
+			default:
+				http.Error(w, `{"StatusCode":2,"Msg":"invalid reference"}`, http.StatusTeapot)
+			}
+		case "/get/0x01bb?l1_inclusion_block_number=42":
+			_, _ = w.Write([]byte("next frame"))
+		default:
+			t.Errorf("unexpected request: %s", r.RequestURI)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	logger := testlog.Logger(t, log.LevelWarn)
+	cfg := altda.Config{CommitmentType: altda.GenericCommitmentType, ChallengeWindow: 90}
+	m := &altda.NoopMetrics{}
+	state := altda.NewState(logger, m, cfg)
+	client := altda.NewDAClient(server.URL+"/", false, false)
+	da := altda.NewAltDAWithState(logger, cfg, client, m, state)
+	src := &fakeDataIter{
+		data: []eth.Data{altda.GenericCommitment{0xaa}.TxData(), altda.GenericCommitment{0xbb}.TxData(), nil},
+		errs: []error{nil, nil, io.EOF},
+	}
+	ds := NewAltDADataSource(logger, src, nil, da, 0, eth.L1BlockRef{Number: 42})
+	for _, want := range []error{ErrTemporary, ErrTemporary, ErrTemporary, NotEnoughData} {
+		data, err := ds.Next(t.Context())
+		require.ErrorIs(t, err, want)
+		require.Nil(t, data)
+		require.True(t, state.NoCommitments())
+	}
+	data, err := ds.Next(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, eth.Data("next frame"), data)
+	require.False(t, state.NoCommitments())
+	_, err = ds.Next(t.Context())
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestAltDADroppedFrameChannelTimeout(t *testing.T) {
+	first, err := txMarshalFrames(testFramesToFrames("a:0:foo"))
+	require.NoError(t, err)
+	resubmitted, err := txMarshalFrames(testFramesToFrames("b:0:foobar!"))
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/get/0x0101":
+			_, _ = w.Write(first)
+		case "/get/0x0102":
+			http.Error(w, `{"StatusCode":4}`, http.StatusTeapot)
+		case "/get/0x0103":
+			_, _ = w.Write(resubmitted)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	logger := testlog.Logger(t, log.LevelWarn)
+	cfg := altda.Config{CommitmentType: altda.GenericCommitmentType, ChallengeWindow: 90}
+	da := altda.NewAltDA(logger, altda.CLIConfig{DAServerURL: server.URL}, cfg, &altda.NoopMetrics{})
+	rollupCfg := &rollup.Config{GraniteTime: ptr.New(uint64(0)), HoloceneTime: ptr.New(uint64(0))}
+	spec := rollup.NewChainSpec(rollupCfg)
+	l1 := NewL1Traversal(logger, rollupCfg, nil)
+	source := &MockDataSource{}
+	defer source.AssertExpectations(t)
+	retrieval := NewL1Retrieval(logger, source, l1)
+	frames := NewFrameQueue(logger, rollupCfg, retrieval)
+	assembler := NewChannelAssembler(logger, spec, frames, metrics.NoopMetrics)
+	openBlock := func(number uint64, keys ...byte) {
+		l1.block = eth.L1BlockRef{Number: number}
+		l1.done = false
+		src := &fakeDataIter{data: make([]eth.Data, len(keys)+1), errs: make([]error, len(keys)+1)}
+		for i, key := range keys {
+			src.data[i] = altda.GenericCommitment{key}.TxData()
+		}
+		src.errs[len(keys)] = io.EOF
+		source.ExpectOpenData(l1.block, NewAltDADataSource(logger, src, nil, da, 0, l1.block), common.Address{})
+	}
+
+	// The last frame was rejected, so the channel stays incomplete.
+	openBlock(42, 1, 2)
+	_, err = assembler.NextRawChannel(t.Context())
+	require.ErrorIs(t, err, NotEnoughData)
+	_, err = assembler.NextRawChannel(t.Context())
+	require.ErrorIs(t, err, io.EOF)
+	require.NotNil(t, assembler.channel)
+
+	openBlock(42 + spec.ChannelTimeout(0) + 1)
+	data, err := assembler.NextRawChannel(t.Context())
+	require.ErrorIs(t, err, io.EOF)
+	require.Nil(t, data)
+	require.Nil(t, assembler.channel)
+
+	// The batcher resubmits the complete data in a new channel.
+	openBlock(l1.block.Number+1, 3)
+	data, err = assembler.NextRawChannel(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []byte("foobar"), data)
+}
 
 type MockFinalitySignal struct {
 	mock.Mock
